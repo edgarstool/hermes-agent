@@ -1309,6 +1309,21 @@ class TestTrivialPromptClassifier:
                   "done???", "ok", "yes.", "k", "", "   ", "/help", "lgtm"):
             assert is_trivial_prompt(t), f"expected trivial: {t!r}"
 
+    def test_chinese_acknowledgements(self):
+        from agent.memory_provider import is_trivial_prompt
+
+        for text in ("好", "好的。", "嗯", "嗯嗯", "收到！", "了解", "謝謝",
+                     "谢谢！", "繼續", "继续。", "下一步", "下一步！", "你好"):
+            assert is_trivial_prompt(text), repr(text)
+
+    def test_chinese_requests_still_recall(self):
+        from agent.memory_provider import is_trivial_prompt
+
+        for text in ("好，幫我查", "下一步要怎麼做", "繼續維修", "继续迁移",
+                     "收到後請處理", "你好，找出上次決策", "謝謝你上次提供的資料",
+                     "好…幫我恢復記憶", "下一步？請用昨天的結果"):
+            assert not is_trivial_prompt(text), repr(text)
+
     def test_substantive_and_prefix_collisions_pass_through(self):
         from agent.memory_provider import is_trivial_prompt
 
