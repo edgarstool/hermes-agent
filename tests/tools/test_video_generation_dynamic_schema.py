@@ -83,6 +83,39 @@ class _ImageOnlyProvider(VideoGenProvider):
         return {"success": True}
 
 
+def test_schema_miss_does_not_force_plugin_reload(monkeypatch):
+    """A read-only schema probe must not tear down a warm plugin registry."""
+    from types import SimpleNamespace
+    from tools import video_generation_tool as vt
+
+    calls = []
+    def ensure(*, force=False):
+        calls.append(force)
+
+    monkeypatch.setattr(vt, "_discovered_registry",
+                        lambda: (SimpleNamespace(get_active_provider=lambda: None), ensure))
+    for _ in range(10):
+        schema = vt._build_dynamic_video_schema()
+        assert set(schema["parameters"]["properties"]) == {"prompt"}
+    assert calls == []
+
+
+def test_explicit_generation_can_refresh_missing_provider(monkeypatch):
+    """The actual execution path retains the recovery retry."""
+    from types import SimpleNamespace
+    from tools import video_generation_tool as vt
+
+    calls = []
+    provider = object()
+    def ensure(*, force=False):
+        calls.append(force)
+
+    registry = SimpleNamespace(get_active_provider=lambda: provider if calls else None)
+    monkeypatch.setattr(vt, "_discovered_registry", lambda: (registry, ensure))
+    assert vt._resolve_active_provider(refresh_on_miss=True) is provider
+    assert calls == [True]
+
+
 class TestDynamicSchemaBuilder:
 
 
