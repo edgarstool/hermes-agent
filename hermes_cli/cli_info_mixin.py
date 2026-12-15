@@ -131,6 +131,7 @@ class CLIInfoMixin:
         build_welcome_banner(
             tools=inventory["tools"], get_toolset_for_tool=inventory["get_toolset_for_tool"],
             availability=inventory["availability"], skills_by_category=inventory["skills_by_category"],
+            mcp_status=inventory["mcp_status"],
             **{**banner_kw, "cwd": inventory["cwd"] or banner_kw["cwd"],
                "context_length": inventory["context_length"] or banner_kw["context_length"],
                "session_id": session_label(self.session_id)})

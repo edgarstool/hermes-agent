@@ -682,7 +682,7 @@ def build_welcome_banner(
     console: "Console", model: str, cwd: str, tools: list[dict] | None = None, enabled_toolsets: list[str] | None = None,
     session_id: str | None = None, get_toolset_for_tool=None, context_length: int | None = None, provider: str | None = None,
     availability: dict[str, Any] | None = None, skills_by_category: dict[str, list[str]] | None = None,
-    context_pinned: bool = False, context_marker: str = "",
+    context_pinned: bool = False, context_marker: str = "", mcp_status: list[dict] | None = None,
 ):
     """Build and print a welcome banner with caduceus on left and info on right.
 
@@ -713,7 +713,9 @@ def build_welcome_banner(
         lazy_tools=set(availability.get("lazy_tools", [])), disabled_tools=set(availability.get("disabled_tools", [])),
         accent=accent, dim=dim, text=text)
     # MCP Servers section (only if configured) — see ``_mcp_configured`` for why the cheap probe.
-    mcp_status = _quiet(_probe_mcp_status, []) if _mcp_configured() else []
+    # A supplied gateway snapshot, including an empty list, is authoritative for this session.
+    if mcp_status is None:
+        mcp_status = _quiet(_probe_mcp_status, []) if _mcp_configured() else []
     if mcp_status:
         right_lines += ["", f"[bold {accent}]MCP Servers[/]"]
         right_lines.extend(_mcp_server_line(srv, dim=dim, text=text) for srv in mcp_status)

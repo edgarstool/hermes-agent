@@ -40,9 +40,10 @@ def test_show_model_picker_requests_for_picker():
         "_show_model_picker must forward for_picker=True so providers whose credential "
         "pool is entirely in cooldown remain selectable from the main picker (#103829)"
     )
-    # The reasoning-effort step depends on the capability map; the rebase onto a main
-    # that added ``capabilities=True`` must keep both flags in the same call.
-    assert captured.get("capabilities") is True
+    # Capability work is deferred to the one selected model; provider visibility
+    # still uses the full picker contract (covered by the deferred-capability tests).
+    assert captured.get("capabilities") is False
+    assert providers[0]["_deferred_capabilities"] is True
     # Visibility only: this call live-probes the current custom endpoint, which must keep
     # its historical 5s discovery budget instead of the 1.5s fast-picker one (#103843).
     assert captured.get("fast_custom_probe") is False

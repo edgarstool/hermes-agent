@@ -102,12 +102,12 @@ def check_video_generation_requirements() -> bool:
     return any(_provider_call(p, "is_available", False) for p in registry_mod.list_providers())
 
 
-def _resolve_active_provider():
-    """Active provider or None; a miss forces a discovery refresh (sessions older than the plugin install)."""
+def _resolve_active_provider(*, refresh_on_miss: bool = False):
+    """Resolve the warm registry; only explicit execution may retry discovery on a miss."""
     try:
         registry_mod, ensure_discovered = _discovered_registry()
         provider = registry_mod.get_active_provider()
-        if provider is None:
+        if provider is None and refresh_on_miss:
             ensure_discovered(force=True)
             provider = registry_mod.get_active_provider()
         return provider
@@ -169,7 +169,7 @@ def _handle_video_generate(args: dict[str, Any], **_kw: Any) -> str:
     # No video API reads our disk, so local paths become data: URLs (guarded read) for every
     # backend; only a provider declaring an inline body budget gets its sources downscaled.
     sources = ([image_url] if image_url else []) + (reference_image_urls or [])
-    provider = _resolve_active_provider()
+    provider = _resolve_active_provider(refresh_on_miss=True)
     if sources:
         from tools.image_generation_tool import _fit_inline_budget, _inline_local_sources
         try:

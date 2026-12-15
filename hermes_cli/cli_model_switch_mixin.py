@@ -325,6 +325,25 @@ def _picker_offers_reasoning(provider_data: dict, model: str) -> bool:
     """False only when the inventory's capability map says the picked model has no reasoning
     control; unknown capabilities keep the step (a no-op dial beats hiding a real one)."""
     caps = (provider_data or {}).get("capabilities")
+    if (provider_data or {}).get("_deferred_capabilities") and (
+            not isinstance(caps, dict) or model not in caps):
+        # The classic provider/model rows display only names. Resolve the one chosen
+        # route with the same inventory decorator instead of decorating the entire
+        # catalog before the picker can open. Keep config overrides and aggregator
+        # reasoning metadata, and reuse a resolved entry if the user goes back.
+        try:
+            from hermes_cli.config import load_config_readonly
+            from hermes_cli.inventory import _apply_capabilities
+
+            selected_row = {**provider_data, "models": [model]}
+            _apply_capabilities([selected_row], metadata_config=load_config_readonly())
+            resolved = selected_row.get("capabilities")
+            if isinstance(resolved, dict):
+                if not isinstance(caps, dict):
+                    caps = provider_data["capabilities"] = {}
+                caps.update(resolved)
+        except Exception:
+            pass  # Unknown metadata keeps the effort step, as it did before.
     entry = caps.get(model) if isinstance(caps, dict) else None
     return not (isinstance(entry, dict) and entry.get("reasoning") is False)
 
@@ -441,7 +460,9 @@ def _show_model_picker(cli, ctx, force_refresh: bool) -> None:
         providers = build_models_payload(
             ctx, probe_custom_providers=force_refresh,
             probe_current_custom_provider=not force_refresh,
-            capabilities=True,  # the effort step hides itself on reasoning-free routes
+            # Provider/model rows render names only; resolve the chosen route's
+            # capability map when deciding whether to offer the effort step.
+            capabilities=False,
             # Keep providers whose pool is entirely in cooldown visible: limits are
             # per-model for many providers, so another model may work (#103829) —
             # same contract as the gateway picker (#66584) and aux pickers (#66624).
@@ -458,6 +479,8 @@ def _show_model_picker(cli, ctx, force_refresh: bool) -> None:
         for form, desc_key in _MODEL_USAGE_ROWS:
             _cprint(f"  {form.ljust(_MODEL_USAGE_COL)} {t(desc_key)}")
         return
+    for provider in providers:
+        provider["_deferred_capabilities"] = True
     cli._open_model_picker(
         providers, cli.model or "unknown", get_label(cli.provider) if cli.provider else "unknown",
         user_provs=ctx.user_providers if ctx is not None else None,
