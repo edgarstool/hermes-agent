@@ -64,7 +64,8 @@ def restart_wait_budget() -> float:
     return _get_restart_exit_wait_budget()
 
 
-def wait_for_successor(attempt, *, announce, wake=None, budget=None, clock=time.monotonic):
+def wait_for_successor(attempt, *, announce, wake=None, budget=None, clock=time.monotonic,
+                       retry_initial_transport=False):
     """``attempt(remaining)``, retried while its owner restarts (``remaining``: seconds left in the
     wait, ``None`` before it starts). The first restart refusal calls ``announce()`` once; from then
     on any restartable failure (the old owner exiting, the successor starting) is retried with
@@ -72,6 +73,8 @@ def wait_for_successor(attempt, *, announce, wake=None, budget=None, clock=time.
     ``GatewayClientError`` saying the owner did not come back is raised (never the bare reason code).
     ``wake`` (a ``threading.Event`` Ctrl+C sets) stops the wait with :class:`SuccessorWaitStopped`,
     checked before every attempt and polled by the attempt's own waits (:class:`CallStopped`).
+    retry_initial_transport also starts that bounded wait on a first transport loss. Only
+    idempotent session-open callers opt in; ordinary callers retain unknown-outcome protection.
     Any other failure is raised at once."""
     from agent.i18n import t
     from agent.retry_utils import jittered_backoff
@@ -88,7 +91,7 @@ def wait_for_successor(attempt, *, announce, wake=None, budget=None, clock=time.
             raise SuccessorWaitStopped(t("cli.gateway_restart.stopped")) from None
         except Exception as exc:  # health: allow BLE001 -- classified below; anything not a restart is re-raised
             if deadline is None:
-                if not owner_restarting(exc):
+                if not (owner_restarting(exc) or (retry_initial_transport and _transport_lost(exc))):
                     raise
                 announce()
                 deadline = clock() + (restart_wait_budget() if budget is None else budget)
@@ -156,7 +159,9 @@ def through_owner_restart(cli, store, open_):
         _announce(t("cli.gateway_restart.waiting"))
     store.retry = (prepared, wake.is_set)
     try:
-        return wait_for_successor(attempt, announce=announce, wake=wake)
+        # A retiring owner can commit session.create, then lose its reply before sending a drain
+        # refusal. The frozen request_id above makes the first transport loss safe to retry too.
+        return wait_for_successor(attempt, announce=announce, wake=wake, retry_initial_transport=True)
     except KeyboardInterrupt:  # Ctrl+C before the app runs (startup): the same clean stop
         if not announced:
             raise
