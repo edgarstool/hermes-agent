@@ -158,3 +158,54 @@ async def test_cli_surface_counts_kanban_skills_like_main_cli_without_leaking(tm
     tui = (await call('session.create', request_id='tui', source='tui', cwd=str(repo)))['info']
     assert tui['skills']['devops'] == ['arxiv'], tui['skills']
     assert [s['name'] for s in find_all_skills()] == ['arxiv']
+
+@pytest.mark.asyncio
+async def test_edgar_compact_resume_does_not_wait_for_cold_inventory(tmp_path, monkeypatch, repo):
+    import asyncio
+    from gateway import run, session_local_inventory as inventory
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_controls import AuthorityConnection
+    from tui_gateway.contracts.registry import CANONICAL_METHODS
+    home = tmp_path / 'home'
+    home.mkdir()
+    (home / 'config.yaml').write_text(
+        'model: {default: gpt-5.4, provider: custom, base_url: "http://127.0.0.1:9/v1"}\n'
+        'platform_toolsets: {cli: [file, terminal]}\n')
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setattr(run, '_hermes_home', home)
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False,
+                             _cached_agent_for=lambda route: None)
+    runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
+    authority = await initialize_session_authority(runner, profile_id=str(home), instance_id='first')
+    connection = AuthorityConnection(authority, object(), {'user_id': 'human'})
+    async def call(method, **params):
+        reply = await connection.dispatch({'id': 1, 'method': method, 'params': params})
+        assert 'result' in reply, reply
+        return reply['result']
+    created = await call('session.create', request_id='compact', source='tui', cwd=str(repo))
+    sid = created['session_id']
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    original = inventory._cached_session_inventory
+    async def slow(*a, **kw):
+        entered.set()
+        await release.wait()
+        return await original(*a, **kw)
+    monkeypatch.setattr(inventory, '_cached_session_inventory', slow)
+    try:
+        compact = await asyncio.wait_for(call('session.resume', session_id=sid, omit_messages=True), timeout=2)
+        CANONICAL_METHODS['session.resume'].result.model_validate(compact)
+        assert compact['session_id'] == sid
+        assert compact['info']['model']
+        assert 'tools' not in compact['info']
+        await asyncio.wait_for(entered.wait(), timeout=2)
+    finally:
+        release.set()
+        tasks = list(getattr(inventory, '_paged_inventory_tasks', {}).values())
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+    full = await call('session.info', session_id=sid)
+    assert full['tools']

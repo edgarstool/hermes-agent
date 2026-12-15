@@ -354,7 +354,46 @@ async def _cached_session_inventory(authority, policy, agent, cwd, *, max_age_s:
     return copy.deepcopy(await asyncio.shield(task)), False
 
 
-async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume: bool = False):
+# Compact clients page history independently. Keep display inventory off the
+# first attachment's critical path, including a completely cold cache.
+_paged_inventory_tasks = {}
+_PAGED_INVENTORY_LIMIT = 2
+_PAGED_DISPLAY_FIELDS = frozenset({
+    "tools", "skills", "mcp_servers", "version", "release_date",
+    "update_behind", "update_command", "branch", "project", "context_length",
+    "enabled_toolsets", "tool_availability", "tool_availability_warnings",
+    "unknown_toolsets", "tool_count",
+})
+
+
+def _schedule_compact_inventory(authority, ref, live, *, live_reconnect):
+    from gateway.session_local import publish_local_session_info
+    key = (id(authority), ref.session_id)
+    if key in _paged_inventory_tasks or len(_paged_inventory_tasks) >= _PAGED_INVENTORY_LIMIT:
+        return
+    handle = authority._handle(ref)
+    fence = (handle.authority_epoch, handle.revision, handle.execution_generation)
+
+    async def enrich():
+        try:
+            full = await snapshot_info(authority, ref, live_reconnect=live_reconnect)
+            if getattr(authority, 'retired', False) or authority.sessions.get(ref.session_id) is not live:
+                return
+            current = authority._handle(ref)
+            if (current.authority_epoch, current.revision, current.execution_generation) != fence:
+                return
+            display = {k: v for k, v in full.items() if k in _PAGED_DISPLAY_FIELDS}
+            if display:
+                publish_local_session_info(authority, ref, display, live=live)
+        except Exception:
+            logger.debug("compact session inventory refresh failed", exc_info=True)
+
+    task = asyncio.create_task(enrich())
+    _paged_inventory_tasks[key] = task
+    task.add_done_callback(lambda done: _paged_inventory_tasks.pop(key, None))
+
+
+async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume: bool = False, compact: bool = False):
     """``local_session_info`` plus main's inventory, every read off the owner loop. The inventory is
     cached and single-flight (:func:`_cached_session_inventory`); a cache hit still overlays fresh
     :func:`volatile_inventory`. *live_reconnect*: a live same-epoch WS reconnect, which reuses the
@@ -381,6 +420,11 @@ async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume:
             raise
 
     info, usage = await asyncio.to_thread(_read_local_and_usage)
+    if compact:
+        if usage is not None:
+            info['usage'] = usage
+        _schedule_compact_inventory(authority, ref, live, live_reconnect=live_reconnect)
+        return info
     cwd = info.get("cwd")
     max_age_s = _RECONNECT_INVENTORY_TTL_S if live_reconnect else _FRESH_INVENTORY_TTL_S
     inventory, from_cache = await _cached_session_inventory(authority, policy, agent, cwd, max_age_s=max_age_s,
