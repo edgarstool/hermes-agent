@@ -3,15 +3,159 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
 import logging
+import threading
+import time
 from contextvars import copy_context
 from dataclasses import dataclass, replace
 from threading import Lock, Thread, current_thread
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from datetime import UTC
 
 _pricing_prewarm_lock = Lock()
 _pricing_prewarm_threads: dict[tuple[str, tuple[tuple[str, str], ...]], Thread] = {}
+
+
+# ── Payload memo (local, in-process, $0) ───────────────────────────────────────
+# A cold ``model.options`` costs seconds: 24-29 providers, 820-1523 models, and (before the auth read
+# scope in ``hermes_cli.auth``) hundreds of re-parses of one auth.json. The picker is re-opened
+# constantly — every ``/model``, every dashboard tab, every Desktop picker open — and re-assembling an
+# unchanged payload each time is the 0.9-2.7 s warm stall measured on ctb1.
+#
+# So the finished payload is memoised per (payload shape, config context, credential/config
+# fingerprint) for ``_PAYLOAD_CACHE_TTL_S``. Deliberate boundaries:
+#   * Deep-copied in and out: callers mutate rows (the TUI overlays agent state, tests poke at them),
+#     and a shared dict would leak one caller's edit into the next.
+#   * The fingerprint covers auth.json / .env / config.yaml mtimes plus the credential env vars the
+#     assembly reads, so a login, logout, key paste or provider edit invalidates on the next open —
+#     live credential switching keeps working exactly as before.
+#   * ``refresh=True`` bypasses and rewrites the memo (an explicit user refresh must re-probe).
+#   * Single-flight: concurrent opens of the same shape share one assembly instead of each running
+#     the full provider sweep, so a burst of Desktop/TUI opens does not multiply the cold cost.
+#   * A failed assembly is never stored; the next caller retries.
+_PAYLOAD_CACHE_TTL_S = 30.0
+_PAYLOAD_CACHE_MAX = 16
+_payload_cache: dict[tuple, tuple[float, dict]] = {}
+_payload_cache_lock = threading.Lock()
+_payload_inflight: dict[tuple, threading.Event] = {}
+
+
+def invalidate_models_payload_cache() -> None:
+    """Drop every memoised payload (credential rotation, provider add/remove, an explicit refresh).
+
+    The fingerprint already invalidates on the files those actions write; this is the explicit hook
+    for callers that mutate credentials in memory (a same-process key save) without touching a file
+    the fingerprint stats.
+    """
+    with _payload_cache_lock:
+        _payload_cache.clear()
+
+
+def _env_credential_fingerprint() -> tuple[tuple[str, str], ...]:
+    """The credential-shaped env values this assembly reads, as a stable, hashable key.
+
+    Hashed rather than stored raw so a memo key never carries a secret, and compared per name so a
+    key rotated in place (same var, new value) still invalidates.
+    """
+    import os
+    names = sorted(name for name in os.environ if name.endswith(
+        ("_API_KEY", "_TOKEN", "_KEY", "_SECRET", "_CREDENTIALS", "_BASE_URL")))
+    digest = hashlib.blake2b(digest_size=16)
+    for name in names:
+        digest.update(name.encode("utf-8", "replace"))
+        digest.update(b"\0")
+        digest.update(str(os.environ.get(name, "")).encode("utf-8", "replace"))
+        digest.update(b"\0")
+    return ((f"env:{len(names)}", digest.hexdigest()),)
+
+
+def _credential_file_fingerprint() -> tuple[tuple[str, str], ...]:
+    """Stat signatures of the credential/config files an assembly reads, per Hermes home.
+
+    ``file_cache_version`` (mtime + size + inode + ctime, plus a digest while the file is racy) is the
+    same key ``auth.json``'s own memos use, so "a write happened" means the same thing everywhere.
+    A missing file is recorded as such: creating auth.json (first login) must invalidate too.
+    """
+    from hermes_constants import get_hermes_home
+    from utils import file_cache_version
+
+    home = get_hermes_home()
+    parts: list[tuple[str, str]] = []
+    for name in ("auth.json", "config.yaml", ".env"):
+        path = home / name
+        try:
+            parts.append((name, repr(file_cache_version(path))))
+        except OSError:
+            parts.append((name, "missing"))
+    return tuple(parts)
+
+
+def _payload_cache_key(ctx: ConfigContext, options: dict) -> tuple:
+    """Identity of one payload shape: the flags, the caller's context, and the on-disk credentials."""
+    from hermes_constants import get_hermes_home, hermes_home_key
+
+    user_providers = ctx.user_providers if isinstance(ctx.user_providers, dict) else {}
+    try:
+        from providers import registry_generation
+
+        provider_generation = registry_generation()
+    except Exception:
+        provider_generation = None
+    return (
+        # The profile: two profiles' identical-looking contexts must never share a payload.
+        hermes_home_key(get_hermes_home()),
+        tuple(sorted(options.items())),
+        ctx.current_provider, ctx.current_model, ctx.current_base_url,
+        json.dumps(user_providers, sort_keys=True, default=str),
+        json.dumps(ctx.custom_providers, sort_keys=True, default=str),
+        tuple(ctx.excluded_providers or ()),
+        _credential_file_fingerprint(),
+        _env_credential_fingerprint(),
+        # A plugin registering/removing a provider changes what the sweep can emit.
+        provider_generation,
+    )
+
+
+def _memoized_payload(key: tuple, build: Callable[[], dict], *, ctx: ConfigContext, options: dict) -> dict:
+    """Serve *key*'s payload from the memo, else build it once for every concurrent caller."""
+    now = time.monotonic()
+    with _payload_cache_lock:
+        entry = _payload_cache.get(key)
+        if entry is not None and now - entry[0] < _PAYLOAD_CACHE_TTL_S:
+            return copy.deepcopy(entry[1])
+        waiter = _payload_inflight.get(key)
+        if waiter is None:
+            waiter = _payload_inflight[key] = threading.Event()
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        # Another thread is assembling the same shape: wait for it rather than duplicating seconds
+        # of provider probing. Bounded so a stuck leader cannot wedge a picker open forever.
+        waiter.wait(_PAYLOAD_CACHE_TTL_S * 4)
+        with _payload_cache_lock:
+            entry = _payload_cache.get(_payload_cache_key(ctx, options))
+        if entry is not None:
+            return copy.deepcopy(entry[1])
+        return build()  # leader failed or timed out: assemble it ourselves
+    try:
+        payload = build()
+        # Store under the POST-build fingerprint: assembling seeds the credential pool, which rewrites
+        # auth.json, so the key computed before the build no longer describes the state the payload
+        # was derived from (and the next caller would miss forever).
+        store_key = _payload_cache_key(ctx, options)
+        with _payload_cache_lock:
+            _payload_cache[store_key] = (time.monotonic(), copy.deepcopy(payload))
+            while len(_payload_cache) > _PAYLOAD_CACHE_MAX:
+                _payload_cache.pop(next(iter(_payload_cache)))
+        return payload
+    finally:
+        with _payload_cache_lock:
+            _payload_inflight.pop(key, None)
+        waiter.set()
 
 
 @dataclass(frozen=True)
@@ -90,18 +234,56 @@ def build_models_payload(
     cannot stall the response (GUI picker opens). ``fast_custom_probe`` overrides the
     custom-endpoint discovery budget ``for_picker`` otherwise implies (1.5s vs 5s) — ``None`` keeps
     the coupling, ``False`` retains the full 5s budget (#103843)."""
+    from hermes_cli.auth import _auth_store_read_scope
     from hermes_cli.model_switch import list_authenticated_providers
 
-    rows = list_authenticated_providers(
-        current_provider=ctx.current_provider, current_base_url=ctx.current_base_url,
-        current_model=ctx.current_model, user_providers=ctx.user_providers,
-        custom_providers=ctx.custom_providers, force_fresh_nous_tier=force_fresh_nous_tier,
-        max_models=max_models, refresh=refresh, probe_custom_providers=probe_custom_providers,
-        probe_current_custom_provider=probe_current_custom_provider, for_picker=for_picker,
-        excluded_providers=ctx.excluded_providers or [],
-        non_blocking_catalogs=non_blocking_catalogs, fast_custom_probe=fast_custom_probe,
-    )
+    options = {
+        "explicit_only": explicit_only, "include_unconfigured": include_unconfigured,
+        "picker_hints": picker_hints, "canonical_order": canonical_order, "pricing": pricing,
+        "pricing_cache_only": pricing_cache_only, "capabilities": capabilities, "featured": featured,
+        "force_fresh_nous_tier": force_fresh_nous_tier, "probe_custom_providers": probe_custom_providers,
+        "probe_current_custom_provider": probe_current_custom_provider, "for_picker": for_picker,
+        "max_models": max_models, "non_blocking_catalogs": non_blocking_catalogs,
+        "fast_custom_probe": fast_custom_probe,
+    }
 
+    def _assemble() -> dict:
+        # One assembly, one auth.json parse. Every credential probe below (per provider, per section,
+        # plus each ``load_pool`` seeding pass) reads the same store; without this scope each re-opened
+        # and re-parsed it — 327 file reads and ~2 s of a cold ``model.options``. The post-passes that
+        # also consult credentials (pricing's Nous tier check) stay inside for the same reason.
+        with _auth_store_read_scope():
+            rows = list_authenticated_providers(
+                current_provider=ctx.current_provider, current_base_url=ctx.current_base_url,
+                current_model=ctx.current_model, user_providers=ctx.user_providers,
+                custom_providers=ctx.custom_providers, force_fresh_nous_tier=force_fresh_nous_tier,
+                max_models=max_models, refresh=refresh, probe_custom_providers=probe_custom_providers,
+                probe_current_custom_provider=probe_current_custom_provider, for_picker=for_picker,
+                excluded_providers=ctx.excluded_providers or [],
+                non_blocking_catalogs=non_blocking_catalogs, fast_custom_probe=fast_custom_probe,
+            )
+            return _decorate_model_rows(
+                rows, ctx, explicit_only=explicit_only, include_unconfigured=include_unconfigured,
+                picker_hints=picker_hints, canonical_order=canonical_order, pricing=pricing,
+                pricing_cache_only=pricing_cache_only, capabilities=capabilities, featured=featured,
+                force_fresh_nous_tier=force_fresh_nous_tier)
+
+    # An explicit refresh is the user asking for live data: never answer it from the memo, and store
+    # its result so the next normal open is warm.
+    if refresh:
+        payload = _assemble()
+        with _payload_cache_lock:
+            _payload_cache[_payload_cache_key(ctx, options)] = (time.monotonic(), copy.deepcopy(payload))
+        return payload
+    return _memoized_payload(_payload_cache_key(ctx, options), _assemble, ctx=ctx, options=options)
+
+
+def _decorate_model_rows(
+    rows: list[dict], ctx: ConfigContext, *, explicit_only: bool, include_unconfigured: bool,
+    picker_hints: bool, canonical_order: bool, pricing: bool, pricing_cache_only: bool,
+    capabilities: bool, featured: bool, force_fresh_nous_tier: bool,
+) -> dict:
+    """The row post-passes of :func:`build_models_payload`, run inside its auth read scope."""
     rows, local_row = inject_local_runtime_row(rows, ctx)
 
     moa_row = _moa_provider_row(ctx.current_provider)
@@ -251,7 +433,7 @@ def _apply_limits(rows: list[dict]) -> None:
     when instead of the row just looking broken. Only providers with a persisted pool are read (no
     seeding), and a pool that fails to load says nothing rather than failing the whole catalog."""
     import logging
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from agent.credential_pool import load_pool
     from hermes_cli.auth import read_credential_pool
@@ -368,7 +550,7 @@ _EXHAUSTED_WINDOW_PERCENT = 100.0
 
 
 def _iso_from_epoch(epoch: float) -> str:
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     return datetime.fromtimestamp(float(epoch), UTC).isoformat()
 

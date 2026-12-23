@@ -289,8 +289,15 @@ def session_inventory(authority, policy, agent, cwd):
             if policy is not None and policy.source == "cli":
                 info["skills"] = _cli_skills()
             else:
-                from hermes_cli.banner import get_available_skills
-                info["skills"] = get_available_skills()
+                # A prewarmed profile already walked the skills tree for this fingerprint; reuse it
+                # instead of re-walking it on the first conversation after a gateway restart. Same
+                # builder, same key inputs — a config edit or a new skill invalidates it.
+                warm = _warm_sections(authority) or {}
+                if isinstance(warm.get("skills"), dict):
+                    info["skills"] = warm["skills"]
+                else:
+                    from hermes_cli.banner import get_available_skills
+                    info["skills"] = get_available_skills()
         with contextlib.suppress(Exception):
             from tools.mcp.manager import get_mcp_status
             info["mcp_servers"] = get_mcp_status()
@@ -331,10 +338,20 @@ async def _cached_session_inventory(authority, policy, agent, cwd, *, max_age_s:
         task = None
     if task is None:
         schemas_loaded_before = 'tools.schemas' in sys.modules
+        # A cold build starts from the profile's prewarmed sections when it can. They are a starting
+        # point only — every session-specific field below still comes from this session's policy — and
+        # a failed build never publishes them as this key's entry.
+        base = _warm_base_inventory(authority, policy, agent, cwd)
 
         async def _build():
             try:
-                result = await asyncio.to_thread(session_inventory, authority, policy, agent, cwd)
+                if base is None:
+                    result = await asyncio.to_thread(session_inventory, authority, policy, agent, cwd)
+                else:
+                    def _compose():
+                        return {**base, **session_inventory(authority, policy, agent, cwd)}
+
+                    result = await asyncio.to_thread(_compose)
                 post_key = _inventory_cache_key(authority, policy, agent, cwd)
                 if post_key == key or not schemas_loaded_before:
                     cache[post_key] = (time.monotonic(), copy.deepcopy(result))
@@ -354,6 +371,236 @@ async def _cached_session_inventory(authority, policy, agent, cwd, *, max_age_s:
     return copy.deepcopy(await asyncio.shield(task)), False
 
 
+# ── Cross-session warm inventory ──────────────────────────────────────────────
+# ``_cached_session_inventory`` keys on the session (policy, agent, registry generation, ...), so a
+# gateway restart starts with an empty cache and the FIRST conversation opened afterwards pays the
+# whole tool/skill walk — 2.25-22.5 s on ctb1 versus 0.16-0.6 s warm. Most of that work is identical
+# across sessions of one profile: the skills tree walk and the tool ``check_fn`` probes depend on the
+# profile's config and the registry, not on which chat is opening.
+#
+# The warm below assembles one "anonymous" inventory (no policy, no agent) per profile and files its
+# per-section results under the profile's cache. ``snapshot_info`` then has a warm section cache for a
+# cold session open, and only has to add what the session itself contributes.
+#
+# Isolation is the point, so the boundaries are explicit:
+#   * One entry per ``hermes_home_key()`` — a profile's warm sections are never served to another.
+#   * The warm key carries the same config/registry/check_fn/MCP fingerprint the real key uses, so a
+#     config edit, a plugin load or an MCP state change invalidates it exactly like a real entry.
+#   * Sections only. Session-specific fields (provider, tools of a frozen policy, tool_count) are
+#     never taken from the warm entry; a session's own assembly still computes them.
+#   * Failures are swallowed and leave no entry: a broken profile must never break a session open.
+_WARM_INVENTORY_TTL_S = 300.0
+_warm_inventory_tasks: dict[tuple, asyncio.Task] = {}
+_WARM_SECTIONS = ("skills",)
+
+
+def _profile_identity(authority) -> tuple:
+    """The profile an authority owns, as a cache key.
+
+    ``authority.profile_id`` is the authority's OWN home — the thing the warm sections are derived
+    from. Never ``get_hermes_home()``: a gateway serves several profiles from one process, and the
+    process-wide home is whichever profile the current thread happens to be bound to.
+    """
+    return ("profile", str(getattr(authority, 'profile_id', '') or ''))
+
+
+def _profile_skills_root(authority) -> Optional[Path]:
+    """The profile's own ``skills/`` directory, resolved from the authority (never the ambient home)."""
+    profile_id = str(getattr(authority, 'profile_id', '') or '')
+    if not profile_id:
+        return None
+    return Path(profile_id) / 'skills'
+
+
+def _skills_tree_fingerprint(authority) -> tuple:
+    """Content signature of the profile's skill index files (the warm skills list's only input).
+
+    A new, edited or removed SKILL.md / DESCRIPTION.md must invalidate the warm skills list, exactly
+    as it invalidates ``agent.prompt_builder``'s snapshot. Two deliberate choices:
+
+    * Built from the index FILES' signatures, not a directory's mtime: a directory's mtime moves for
+      reasons that do not change the list (and is coarse on many filesystems), which would make a
+      freshly warmed entry look stale to itself. Adding or removing a skill adds or removes its
+      SKILL.md, so the file list covers it.
+    * Rooted at the AUTHORITY's profile, never ``get_all_skills_dirs()``'s ambient resolution: one
+      gateway serves several profiles from one process, so the ambient home would key one profile's
+      warm entry on another profile's tree (and serve its skills to the wrong chat).
+    """
+    from utils import file_signature
+
+    root = _profile_skills_root(authority)
+    if root is None:
+        return ()
+    parts: list[tuple] = []
+    try:
+        from agent.skill_utils import get_external_skills_dirs, iter_skill_index_files
+
+        roots = [root, *get_external_skills_dirs()]
+    except Exception:
+        roots = [root]
+    for base in roots:
+        for filename in ("SKILL.md", "DESCRIPTION.md"):
+            try:
+                paths = list(iter_skill_index_files(base, filename))
+            except OSError:
+                continue
+            for path in paths:
+                try:
+                    parts.append((filename, str(path), file_signature(path.stat())))
+                except OSError:
+                    continue
+    return tuple(parts)
+
+
+def _warm_inventory_key(authority) -> tuple:
+    """Profile identity + everything that would invalidate the warm sections.
+
+    Mirrors :func:`_inventory_cache_key`'s volatile half — the parts that do NOT depend on the session
+    (config file, tool registry, check_fn epoch, MCP runtime) — plus the skills tree itself, which is
+    the one input only the warm sections read. A change in any of them means the warm entry is as
+    stale as a real one and must not be reused.
+    """
+    from tools.registry import check_fn_cache_epoch, registry
+
+    return (
+        _profile_identity(authority),
+        registry._generation,
+        check_fn_cache_epoch(),
+        _config_file_fingerprint(getattr(authority, 'profile_id', None)),
+        (os.environ.get('HERMES_KANBAN_TASK') or '') != '',
+        _mcp_runtime_signature(),
+        _skills_tree_fingerprint(authority),
+    )
+
+
+def warm_inventory(authority, cwd=None) -> dict:
+    """Build the session-independent half of the banner inventory for one profile.
+
+    Runs off the owner loop (it does the same I/O a real assembly does). Returns the section dict;
+    :func:`prewarm_session_inventory` is the async, fire-and-forget entry point.
+
+    Runs under the AUTHORITY's home override — the same mechanism ``_make_agent`` uses for a resumed
+    profile — because the skills scan resolves ``HERMES_HOME`` and a multiplexed gateway would
+    otherwise warm whichever profile the worker thread happened to be bound to.
+
+    Also pays the one-off module-import cost of the tool layer (``tools.schemas`` imports the whole
+    built-in tool registry, ~5 s cold on a 1-vCPU host and the largest single term in a cold
+    ``session.resume``). Importing is idempotent and side-effect-free for the caller's answer, so
+    doing it here moves that cost off the user's first open without changing what any build computes.
+    """
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    info: dict = {}
+    profile_id = str(getattr(authority, 'profile_id', '') or '')
+    token = set_hermes_home_override(profile_id) if profile_id else None
+    try:
+        with contextlib.suppress(Exception):
+            from hermes_cli.banner import get_available_skills
+
+            info["skills"] = get_available_skills()
+    finally:
+        if token is not None:
+            reset_hermes_home_override(token)
+    with contextlib.suppress(Exception):
+        # Import-only: the registry walk a cold tool snapshot would otherwise pay on the open path.
+        from tools import schemas as tool_schemas
+
+        tool_schemas.get_tool_definitions(enabled_toolsets=["file", "terminal"], quiet_mode=True)
+    with contextlib.suppress(Exception):
+        from tools.mcp.manager import get_mcp_status
+
+        info["mcp_servers"] = get_mcp_status()
+    with contextlib.suppress(Exception):
+        from hermes_cli import __release_date__
+        from hermes_cli.version_info import get_version_info
+
+        info["version"] = get_version_info().base_version
+        info["release_date"] = __release_date__
+    with contextlib.suppress(Exception):
+        info.update(volatile_inventory(cwd))
+    return info
+
+
+def _store_warm_sections(authority, sections: dict) -> None:
+    """File *sections* under the profile's warm key, replacing an older warm entry."""
+    if not sections:
+        return
+    cache = getattr(authority, '_inventory_cache', None)
+    if cache is None:
+        cache = authority._inventory_cache = collections.OrderedDict()
+    key = ('warm', _warm_inventory_key(authority))
+    cache[key] = (time.monotonic(), copy.deepcopy(sections))
+    cache.move_to_end(key)
+    while len(cache) > _INVENTORY_CACHE_MAX:
+        cache.popitem(last=False)
+
+
+def _warm_sections(authority) -> Optional[dict]:
+    """The profile's warm sections when the current fingerprint still matches, else ``None``."""
+    cache = getattr(authority, '_inventory_cache', None)
+    if not cache:
+        return None
+    entry = cache.get(('warm', _warm_inventory_key(authority)))
+    if entry is None:
+        return None
+    cached_at, sections = entry
+    if time.monotonic() - cached_at >= _WARM_INVENTORY_TTL_S:
+        return None
+    return copy.deepcopy(sections)
+
+
+def prewarm_session_inventory(authority, cwd=None) -> Optional[asyncio.Task]:
+    """Start (once per profile) the background warm of a profile's inventory sections.
+
+    Single-flight per profile: a second call while one is running returns that task instead of
+    starting another walk. Fire-and-forget and fully exception-isolated — a gateway that cannot warm
+    must still serve conversations, just with the pre-existing cold-open cost.
+    """
+    try:
+        key = _profile_identity(authority)
+    except Exception:
+        return None
+    existing = _warm_inventory_tasks.get(key)
+    if existing is not None and not existing.done():
+        return existing
+    if _warm_sections(authority) is not None:
+        return None  # already warm for this fingerprint
+
+    async def _warm():
+        try:
+            sections = await asyncio.to_thread(warm_inventory, authority, cwd)
+            _store_warm_sections(authority, sections)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("session inventory prewarm failed", exc_info=True)
+        finally:
+            if _warm_inventory_tasks.get(key) is task:
+                _warm_inventory_tasks.pop(key, None)
+
+    task = asyncio.create_task(_warm())
+    _warm_inventory_tasks[key] = task
+    task.add_done_callback(_consume_unobserved)
+    return task
+
+
+def _warm_base_inventory(authority, policy, agent, cwd) -> Optional[dict]:
+    """The profile's prewarmed sections a session's own assembly may reuse as a starting point.
+
+    Only when the session has no agent of its own yet (a lazy open): a built agent's tool list and
+    system prompt must come from the agent, never from a profile-wide warm entry. Only the sections
+    whose inputs are profile-wide (the skills tree walk) are offered — the tool list and provider
+    always come from the session's own policy.
+    """
+    if agent is not None:
+        return None
+    warm = _warm_sections(authority)
+    if not warm:
+        return None
+    base = {section: warm[section] for section in _WARM_SECTIONS if section in warm}
+    return base or None
+
+
 # Compact clients page history independently. Keep display inventory off the
 # first attachment's critical path, including a completely cold cache.
 _paged_inventory_tasks = {}
@@ -364,6 +611,93 @@ _PAGED_DISPLAY_FIELDS = frozenset({
     "enabled_toolsets", "tool_availability", "tool_availability_warnings",
     "unknown_toolsets", "tool_count",
 })
+# Refreshes started by a fast resume; keyed like ``_paged_inventory_tasks`` so one open never stacks
+# rebuilds. Bounded: a burst of opens must not fork a rebuild per session.
+_resume_refresh_tasks = {}
+_RESUME_REFRESH_LIMIT = 4
+
+
+def _resume_fast_inventory(authority, policy, agent, cwd, *, max_age_s: float) -> Optional[dict]:
+    """The inventory a ``session.resume`` can answer with RIGHT NOW, or ``None`` if it must build.
+
+    Only a cache entry for this exact key qualifies — it is the session's own previously published
+    inventory, so it is always correct to show (stale-while-revalidate: an expired entry answers at
+    once while the rebuild runs behind it). The profile's prewarmed sections are NOT an answer on
+    their own: they carry the skills walk and version, not this session's tool list or provider, and
+    handing them to a full-snapshot client would drop fields the banner renders. They only seed a
+    cold build (:func:`_warm_base_inventory`).
+
+    Whenever the served entry was expired, a rebuild is scheduled in the background so the next open
+    is warm.
+    """
+    inventory = _peek_inventory(authority, policy, agent, cwd, max_age_s=max_age_s)
+    if inventory is None:
+        return None
+    _schedule_resume_refresh(authority, policy, agent, cwd, max_age_s=max_age_s)
+    return inventory
+
+
+def _schedule_resume_refresh(authority, policy, agent, cwd, *, max_age_s: float) -> None:
+    """Rebuild this session's inventory in the background, deduped per session.
+
+    A failed refresh leaves the previous entry untouched (``_cached_session_inventory`` only stores a
+    successful result), so a broken provider probe degrades to the stale-but-valid inventory the
+    caller just received rather than blanking the banner.
+    """
+    key = (id(authority), str(getattr(policy, 'cwd', '') or cwd or ''))
+    existing = _resume_refresh_tasks.get(key)
+    if existing is not None and not existing.done():
+        return
+    if len(_resume_refresh_tasks) >= _RESUME_REFRESH_LIMIT:
+        return
+    if _inventory_is_fresh(authority, policy, agent, cwd, max_age_s=max_age_s):
+        return  # already fresh: nothing to revalidate
+
+    async def _refresh():
+        try:
+            await _cached_session_inventory(authority, policy, agent, cwd, max_age_s=max_age_s)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("resume inventory refresh failed; keeping the served entry", exc_info=True)
+        finally:
+            _resume_refresh_tasks.pop(key, None)
+
+    task = asyncio.create_task(_refresh())
+    _resume_refresh_tasks[key] = task
+    task.add_done_callback(_consume_unobserved)
+
+
+def _peek_inventory(authority, policy, agent, cwd, *, max_age_s: float) -> Optional[dict]:
+    """This key's cache entry, fresh or expired, without ever starting a build."""
+    cache = getattr(authority, '_inventory_cache', None)
+    if not cache:
+        return None
+    try:
+        key = _inventory_cache_key(authority, policy, agent, cwd)
+    except Exception:
+        return None
+    entry = cache.get(key)
+    if entry is None:
+        return None
+    cached_at, cached_val = entry
+    if time.monotonic() - cached_at >= _WARM_INVENTORY_TTL_S:
+        return None  # too old to stand in for a real answer; let the caller build
+    cache.move_to_end(key)
+    return copy.deepcopy(cached_val)
+
+
+def _inventory_is_fresh(authority, policy, agent, cwd, *, max_age_s: float) -> bool:
+    """Whether this key's entry is inside *max_age_s* (no revalidation needed)."""
+    cache = getattr(authority, '_inventory_cache', None)
+    if not cache:
+        return False
+    try:
+        key = _inventory_cache_key(authority, policy, agent, cwd)
+    except Exception:
+        return False
+    entry = cache.get(key)
+    return entry is not None and time.monotonic() - entry[0] < max_age_s
 
 
 def _schedule_compact_inventory(authority, ref, live, *, live_reconnect):
@@ -427,6 +761,20 @@ async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume:
         return info
     cwd = info.get("cwd")
     max_age_s = _RECONNECT_INVENTORY_TTL_S if live_reconnect else _FRESH_INVENTORY_TTL_S
+    if resume:
+        # A human is waiting on this open. Never make them sit through a cold tool/skill rebuild:
+        # answer from any usable entry (fresh, or expired-but-valid via stale-while-revalidate) and
+        # let the rebuild land in the background, publishing when it does. ``compact`` clients
+        # already took this path above; this covers full-snapshot clients too.
+        served = _resume_fast_inventory(authority, policy, agent, cwd, max_age_s=max_age_s)
+        if served is not None:
+            inventory = served
+            inventory.update(await asyncio.to_thread(volatile_inventory, cwd))
+            if info.get('tool_count') is None:
+                info['tool_count'] = sum(len(names) for names in (inventory.get('tools') or {}).values())
+            if usage is not None:
+                info['usage'] = usage
+            return {**inventory, **info}
     inventory, from_cache = await _cached_session_inventory(authority, policy, agent, cwd, max_age_s=max_age_s,
                                                               serve_stale=resume)
     if from_cache:

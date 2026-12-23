@@ -22,6 +22,7 @@ from __future__ import annotations
 from unittest.mock import patch
 
 
+from hermes_cli import inventory as inventory_module
 from hermes_cli.inventory import (
     ConfigContext,
     build_models_payload,
@@ -785,6 +786,10 @@ def test_picker_metadata_uses_one_config_read_for_real_models_dev_lookups(tmp_pa
             cfg_get_calls += 1
             return real_cfg_get(*keys, **kwargs)
 
+        # This test measures the WORK of one assembly, so it must not be answered from the payload
+        # memo (``build_models_payload`` caches the finished shape; a second identical call is a
+        # hit by design — covered by test_inventory_payload_cache_*).
+        inventory_module.invalidate_models_payload_cache()
         with (
             _list_auth_returning(_rows(model_ids)),
             patch("hermes_cli.inventory._local_runtime_row", return_value=None),

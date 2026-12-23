@@ -1809,8 +1809,13 @@ def _spawn_swr_refresh(cache_key: str, refresh_fn=None) -> None:
         return None
 
     def _refresh() -> None:
+        from hermes_cli.auth import _run_in_auth_read_scope
+
         try:
-            entry = (refresh_fn or _default_refresh)()
+            # One parse per refresh: a provider's catalog probe reads the store several times
+            # (fingerprint, pool seeding, identity). The scope is per thread, so each SWR thread
+            # opens its own — still one open instead of a handful.
+            entry = _run_in_auth_read_scope(refresh_fn or _default_refresh)
             if entry:
                 # _store_cache_entry re-reads under the write lock: the GUI read path spawns one of these
                 # per stale provider, so a plain load-modify-save would let concurrent warms drop rows.

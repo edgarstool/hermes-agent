@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from pm import install_hint
+import copy
 import errno
 import json
 import logging
@@ -717,8 +718,103 @@ def _empty_auth_store() -> dict[str, Any]:
     return {"version": AUTH_STORE_VERSION, "providers": {}}
 
 
+# ── Single-parse read scope ────────────────────────────────────────────────────
+# One model-catalog assembly (``hermes_cli.inventory.build_models_payload``) asks the auth store
+# hundreds of times — once per provider per credential probe (``_auth_store_has_provider``,
+# ``_raw_pool_usable``, ``load_pool`` → ``_seed_from_singletons`` → ``_profile_owns_pool_provider``).
+# Each of those re-opened and re-parsed the same file: measured 327 reads of one ~1 KB auth.json in
+# a single ``model.options`` build, ~2 s of the cold-start stall.
+#
+# The scope below parses the store ONCE and hands every nested read a private deep copy, so a caller
+# that mutates its copy (``_seed_*`` rewrites provider sections) cannot poison a sibling reader — the
+# same isolation ``_load_auth_store`` gave each caller before. Only *reads* are collapsed; writers go
+# through ``_save_auth_store``, which drops the scope so the next read re-parses what it wrote.
+#
+# Correctness boundaries, deliberately narrow:
+#   * Thread-local, not a process global: a gateway serves several profiles on different threads, and
+#     the token must never be shared across them (each thread resolves its own ``HERMES_HOME``).
+#   * Keyed on the resolved path, so a ``set_hermes_home_override`` inside the scope re-parses.
+#   * Keyed on ``file_cache_version``, so a write by ANOTHER process (a rotating OAuth grant, a
+#     concurrent CLI login) invalidates on the next read instead of pinning stale credentials.
+#   * Outside a scope nothing changes: ``_load_auth_store`` is the plain read it always was.
+_AUTH_READ_SCOPE = threading.local()
+
+
+@contextmanager
+def _auth_store_read_scope():
+    """Collapse nested ``_load_auth_store`` reads onto one parse of the same file.
+
+    Entered around one inventory assembly (and its thread-pool workers, which re-enter it via
+    :func:`_run_in_auth_read_scope`). Nested scopes are counted, so an inner assembly joins the
+    outer scope's parse instead of opening its own. A failed read is never cached: the exception
+    propagates as before and the next caller retries.
+    """
+    depth = getattr(_AUTH_READ_SCOPE, "depth", 0)
+    _AUTH_READ_SCOPE.depth = depth + 1
+    if depth == 0:
+        _AUTH_READ_SCOPE.entries = {}
+    try:
+        yield
+    finally:
+        _AUTH_READ_SCOPE.depth = depth
+        if depth == 0:
+            _AUTH_READ_SCOPE.entries = {}
+
+
+def _run_in_auth_read_scope(fn, *args, **kwargs):
+    """Run ``fn`` inside a read scope on the CALLING thread, so a worker's own ``HERMES_HOME``
+    resolution and store reads collapse the same way the submitting thread's would."""
+    with _auth_store_read_scope():
+        return fn(*args, **kwargs)
+
+
+def _scoped_auth_store_read(auth_file: Path) -> Optional[dict[str, Any]]:
+    """The scope's parsed store for *auth_file*, parsing it on first use. ``None`` outside a scope."""
+    entries = getattr(_AUTH_READ_SCOPE, "entries", None)
+    if entries is None:
+        return None
+    try:
+        cache_key = (str(auth_file.resolve(strict=False)), file_cache_version(auth_file))
+    except OSError:
+        return None  # vanished/unreadable: let the real read raise or return the empty store
+    hit = entries.get(cache_key)
+    if hit is not None:
+        return copy.deepcopy(hit)
+    store = _load_auth_store_uncached(auth_file)
+    entries[cache_key] = store
+    return copy.deepcopy(store)
+
+
+def _note_auth_store_write(auth_file: Path, auth_store: dict[str, Any]) -> None:
+    """Record a just-completed write as the scope's parse for *auth_file*.
+
+    ``load_pool`` seeds and then persists on many of the reads inside one assembly, so clearing the
+    scope on every write would re-parse on the very next probe — the stall this scope exists to
+    remove. Registering the bytes we wrote keeps read-after-write exact (the file now IS this
+    store) and still re-parses if ANOTHER process writes next, because the entry is keyed by the
+    post-write ``file_cache_version``.
+    """
+    entries = getattr(_AUTH_READ_SCOPE, "entries", None)
+    if entries is None:
+        return
+    for stale in [key for key in entries if key[0] == str(auth_file.resolve(strict=False))]:
+        entries.pop(stale, None)
+    try:
+        entries[(str(auth_file.resolve(strict=False)), file_cache_version(auth_file))] = copy.deepcopy(auth_store)
+    except OSError:
+        pass
+
+
 def _load_auth_store(auth_file: Optional[Path] = None) -> dict[str, Any]:
     auth_file = auth_file or _auth_file_path()
+    scoped = _scoped_auth_store_read(auth_file)
+    if scoped is not None:
+        return scoped
+    return _load_auth_store_uncached(auth_file)
+
+
+def _load_auth_store_uncached(auth_file: Path) -> dict[str, Any]:
+    """The actual disk read + parse behind :func:`_load_auth_store`."""
     if not auth_file.exists():
         return _empty_auth_store()
     try:
@@ -780,6 +876,9 @@ def _save_auth_store(auth_store: dict[str, Any], target_path: Optional[Path] = N
     auth_store["version"] = AUTH_STORE_VERSION
     auth_store["updated_at"] = datetime.now(UTC).isoformat()
     _save_private_json(auth_file, auth_store, fsync_dir=True)
+    # This write is the newest truth for this thread: record it in any open read scope so the next
+    # probe sees exactly what landed, without a re-parse.
+    _note_auth_store_write(auth_file, auth_store)
     if target_path is not None:
         # A write-through to the global root must not be masked by the mtime memo: on coarse-mtime
         # filesystems a read-after-write in the same tick would keep serving the pre-write store.

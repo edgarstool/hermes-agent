@@ -524,7 +524,13 @@ async def test_session_info_deleted_during_off_loop_read_refuses_not_found(tmp_p
 
 @pytest.mark.asyncio
 async def test_resume_past_fresh_ttl_answers_from_stale_inventory_and_refreshes_in_background(tmp_path, monkeypatch):
-    """#166279: a phone open (``omit_messages``) past the 30 s TTL never waits on the inventory rebuild."""
+    """#166279: a phone open (``omit_messages``) past the 30 s TTL never waits on the inventory rebuild.
+
+    A compact resume deliberately carries no display inventory on the reply (the client pages history
+    itself); the tool/skill inventory lands later as a ``session.info`` event. So the assertion is
+    "answered without waiting, and the background rebuild published the inventory" — not "the reply
+    itself carries tools".
+    """
     from gateway import session_local_inventory
     from gateway.session_controls import AuthorityConnection
 
@@ -550,9 +556,14 @@ async def test_resume_past_fresh_ttl_answers_from_stale_inventory_and_refreshes_
         release.set()
         resumed = await pending
         assert done, "session.resume waited on the inventory rebuild"
-        assert resumed["info"]["tools"] == created["info"]["tools"]
+        # The compact reply carries the session's own fields, and none of the display inventory.
+        assert resumed["info"]["model"]
+        assert "tools" not in resumed["info"]
+        # The scheduled background rebuild is what fills the inventory in.
+        await asyncio.gather(*list(session_local_inventory._paged_inventory_tasks.values()), return_exceptions=True)
         await asyncio.gather(*authority._inventory_inflight.values())
-        await _rpc(conn, "session.info", session_id=sid)  # the background rebuild refreshed the cache
+        full = await _rpc(conn, "session.info", session_id=sid)  # the background rebuild refreshed the cache
+        assert full["tools"] == created["info"]["tools"]
         assert len(builds) == 1
     finally:
         await conn.close()
