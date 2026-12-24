@@ -242,9 +242,14 @@ def _prefetch_provider_models_parallel(provider_slugs: list[str]) -> None:
         return
 
     import concurrent.futures
+    from hermes_cli.auth import _run_in_auth_read_scope
+
     def _fetch_one(slug: str) -> None:
         try:
-            cached_provider_model_ids(slug, force_refresh=True)
+            # One parse per worker: a prefetch thread probes the store several times per provider
+            # (fingerprint, pool seeding, catalog identity). Threads cannot share a read scope, so
+            # each worker opens its own — still one open instead of a handful.
+            _run_in_auth_read_scope(cached_provider_model_ids, slug, force_refresh=True)
         except Exception:
             pass  # best-effort; picker falls back to curated list
 

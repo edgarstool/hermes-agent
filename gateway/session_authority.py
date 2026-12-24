@@ -1945,4 +1945,11 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
     epochs[store_key] = epoch
     from gateway.session_detached import watch_routes
     watch_routes(runner, store)
+    # Warm this profile's banner inventory in the background so the first conversation opened after a
+    # restart does not pay the whole tool/skill walk (2.25-22.5 s on ctb1 vs 0.16-0.6 s warm). Off the
+    # boot path: a failed or slow warm must never delay or break startup.
+    with contextlib.suppress(Exception):
+        from gateway.session_local_inventory import prewarm_session_inventory
+
+        prewarm_session_inventory(authority)
     return authority
