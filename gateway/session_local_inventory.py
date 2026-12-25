@@ -303,10 +303,11 @@ def session_inventory(authority, policy, agent, cwd):
 
 
 async def _cached_session_inventory(authority, policy, agent, cwd, *, max_age_s: float = _FRESH_INVENTORY_TTL_S,
-                                    serve_stale: bool = False) -> tuple[dict, bool]:
+                                    serve_stale: bool = False, cold_ready=None) -> tuple[dict, bool]:
     """Reuse banner/toolset inventory within *max_age_s* and coalesce concurrent builds (#165070).
     *serve_stale*: an expired entry for the same key answers at once while the rebuild refreshes the
     cache in the background (#166279).
+    *cold_ready*: a compact viewer receives a cold build via this completion callback, not inline.
 
     Returns ``(inventory, from_cache)`` so callers can overlay cheap volatile fields on cache hits.
     """
@@ -351,15 +352,49 @@ async def _cached_session_inventory(authority, policy, agent, cwd, *, max_age_s:
         inflight[key] = task
     if entry is not None and serve_stale:
         return copy.deepcopy(entry[1]), True
+    if entry is None and cold_ready is not None:
+        task.add_done_callback(cold_ready)
+        return {}, False
     return copy.deepcopy(await asyncio.shield(task)), False
 
 
-async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume: bool = False):
+def _compact_inventory_ready(authority, ref, live):
+    """Publish display-only enrichment unless the session or its policy was overtaken."""
+    from gateway.session_local import publish_local_session_info
+    handle = authority._handle(ref)
+    fence = (handle.authority_epoch, handle.revision, handle.execution_generation)
+    config_version = _config_file_fingerprint(authority.profile_id)
+
+    def ready(task):
+        if task.cancelled():
+            return
+        try:
+            inventory = task.result()
+            if getattr(authority, 'retired', False) or authority.sessions.get(ref.session_id) is not live:
+                return
+            current = authority._handle(ref)
+            if ((current.authority_epoch, current.revision, current.execution_generation) != fence
+                    or _config_file_fingerprint(authority.profile_id) != config_version):
+                return
+            fields = {'tools', 'skills', 'mcp_servers', 'version', 'release_date', 'update_behind',
+                      'update_command', 'branch', 'project', 'context_length', 'enabled_toolsets',
+                      'tool_availability', 'tool_availability_warnings', 'unknown_toolsets'}
+            display = {key: copy.deepcopy(value) for key, value in inventory.items() if key in fields}
+            display['tool_count'] = sum(len(names) for names in (display.get('tools') or {}).values())
+            publish_local_session_info(authority, ref, display, live=live)
+        except Exception:
+            logger.debug("compact session inventory refresh failed", exc_info=True)
+
+    return ready
+
+
+async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume: bool = False, compact: bool = False):
     """``local_session_info`` plus main's inventory, every read off the owner loop. The inventory is
     cached and single-flight (:func:`_cached_session_inventory`); a cache hit still overlays fresh
     :func:`volatile_inventory`. *live_reconnect*: a live same-epoch WS reconnect, which reuses the
     inventory for the longer reconnect window (#165070). *resume*: never wait on a rebuild when an
     expired inventory for the same key exists (#166279).
+    *compact*: a cold cache also returns immediately, with fenced display enrichment on completion.
 
     A delete or prune can retire *ref* between the caller's ``authorize`` and the off-loop read; that
     answers ``not_found`` (a ``KeyError`` here would escape the RPC)."""
@@ -384,7 +419,11 @@ async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume:
     cwd = info.get("cwd")
     max_age_s = _RECONNECT_INVENTORY_TTL_S if live_reconnect else _FRESH_INVENTORY_TTL_S
     inventory, from_cache = await _cached_session_inventory(authority, policy, agent, cwd, max_age_s=max_age_s,
-                                                              serve_stale=resume)
+        serve_stale=resume, cold_ready=_compact_inventory_ready(authority, ref, live) if compact else None)
+    if compact and not inventory:
+        if usage is not None:
+            info['usage'] = usage
+        return info
     if from_cache:
         inventory.update(await asyncio.to_thread(volatile_inventory, cwd))
     if info.get('tool_count') is None:

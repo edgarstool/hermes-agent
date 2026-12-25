@@ -111,7 +111,9 @@ def test_a_local_error_during_the_wait_is_raised_at_once():
     assert len(calls) == 2
 
 
-def test_quiet_query_cancel_exits_130(monkeypatch, capsys):
+def test_quiet_query_cancel_exits_130(monkeypatch, capsys, tmp_path):
+    from hermes_cli import _early_recovery
+    monkeypatch.setattr(_early_recovery, "interrupted_pull_marker", lambda root: tmp_path / "update-marker")
     from hermes_cli.cli_agent_setup_mixin import CLIAgentSetupMixin
 
     def stopped():
