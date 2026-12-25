@@ -27,6 +27,10 @@ def _probe_schema(name: str) -> dict:
 
 
 async def _make_authority(tmp_path, monkeypatch, *, extra_config: str = ""):
+    # A linked worktree's gitdir lives in the production checkout; bootstrap must
+    # inspect a disposable update marker rather than the real install's metadata.
+    from hermes_cli import _early_recovery
+    monkeypatch.setattr(_early_recovery, "interrupted_pull_marker", lambda root: tmp_path / "update-marker")
     from gateway import run
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
@@ -65,6 +69,79 @@ async def _rpc(connection, method: str, **params):
     reply = await connection.dispatch({"id": 1, "method": method, "params": params})
     assert "result" in reply, reply
     return reply["result"]
+
+
+@pytest.mark.asyncio
+async def test_compact_cold_resume_returns_before_inventory_and_warms_single_flight(tmp_path, monkeypatch):
+    from gateway import session_local_inventory as inventory
+    from gateway.session_controls import AuthorityConnection
+
+    _home, store, _runner, authority = await _make_authority(tmp_path, monkeypatch)
+    conn = AuthorityConnection(authority, object(), {"user_id": "human"})
+    release, entered = threading.Event(), threading.Event()
+    pending = None
+    try:
+        created = await _rpc(conn, "session.create", request_id="cold", source="gui", cwd=str(tmp_path))
+        sid = created["session_id"]
+        authority._inventory_cache.clear()
+        original = inventory.session_inventory
+        builds = []
+        from gateway import session_local
+        published = []
+        publish = session_local.publish_local_session_info
+
+        def record(*args, **kwargs):
+            published.append(args[2])
+            return publish(*args, **kwargs)
+
+        monkeypatch.setattr(session_local, "publish_local_session_info", record)
+
+        def held(*args):
+            builds.append(1)
+            entered.set()
+            assert release.wait(5.0)
+            return original(*args)
+
+        monkeypatch.setattr(inventory, "session_inventory", held)
+        pending = asyncio.create_task(_rpc(conn, "session.resume", session_id=sid, omit_messages=True))
+        assert await asyncio.to_thread(entered.wait, 5.0)
+        done, _ = await asyncio.wait({pending}, timeout=2.0)
+        release.set()
+        resumed = await pending
+        assert done, "compact cold resume waited for display inventory"
+        assert resumed["session_id"] == sid
+        assert resumed["info"]["model"] == created["info"]["model"]
+        await asyncio.gather(*authority._inventory_inflight.values())
+        full = await _rpc(conn, "session.info", session_id=sid)
+        assert full["tools"] == created["info"]["tools"]
+        assert builds == [1]
+        assert any(frame.get("tools") == full["tools"] for frame in published)
+        assert all("provider" not in frame and "system_prompt" not in frame for frame in published)
+    finally:
+        release.set()
+        if pending is not None:
+            await asyncio.gather(pending, return_exceptions=True)
+        await asyncio.gather(*getattr(authority, "_inventory_inflight", {}).values(), return_exceptions=True)
+        await conn.close()
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_compact_inventory_discards_overtaken_enrichment(monkeypatch):
+    from gateway import session_local, session_local_inventory as inventory
+    live = object()
+    handle = SimpleNamespace(authority_epoch="epoch", revision=1, execution_generation=1)
+    authority = SimpleNamespace(profile_id="test", sessions={"session": live}, _handle=lambda ref: handle)
+    ref = SimpleNamespace(session_id="session")
+    published = []
+    monkeypatch.setattr(inventory, "_config_file_fingerprint", lambda profile: "unchanged")
+    monkeypatch.setattr(session_local, "publish_local_session_info", lambda *a, **kw: published.append(a))
+    ready = inventory._compact_inventory_ready(authority, ref, live)
+    handle.execution_generation += 1
+    completed = asyncio.get_running_loop().create_future()
+    completed.set_result({"tools": {"file": ["read_file"]}})
+    ready(completed)
+    assert published == []
 
 
 @pytest.mark.asyncio

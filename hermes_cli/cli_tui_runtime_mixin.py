@@ -411,8 +411,9 @@ class CLITuiRuntimeMixin:
 
         # Pre-import the agent runtime (~1.5s: run_agent + OpenAI SDK) off-thread; the import
         # lock makes an early submit block on the remaining work rather than redo it.
-        # Skipped when Termux defers agent startup on purpose.
-        if os.environ.get("HERMES_DEFER_AGENT_STARTUP") != "1":
+        # Gateway clients execute no local agent; retain prewarm for standalone clients only.
+        from hermes_cli.gateway_tools_notify import gateway_store
+        if gateway_store(self) is None and os.environ.get("HERMES_DEFER_AGENT_STARTUP") != "1":
             def _prewarm_agent_runtime() -> None:
                 try:
                     import run_agent
